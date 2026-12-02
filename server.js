@@ -1542,8 +1542,16 @@ async function handlePostgresOrderPatch(payload, res) {
       };
     }
   }
+  if (usePostgresPreview) {
+    if (postgresResult.ok === false) {
+      sendJson(res, 500, { ok: false, source: "postgres", postgres: postgresResult, error: postgresResult.error || "postgres order patch failed" });
+      return;
+    }
+    sendJson(res, 200, { ok: true, source: "postgres", postgres: postgresResult });
+    return;
+  }
   const sqliteResult = await patchSqliteOrder(orderId, row);
-  sendJson(res, 200, { ok: true, source: "sqlite+postgres", sqlite: sqliteResult, postgres: postgresResult });
+  sendJson(res, 200, { ok: true, source: "sqlite", sqlite: sqliteResult, postgres: postgresResult });
 }
 
 async function handleOrdersBatchPatch(payload, res) {
@@ -1566,6 +1574,16 @@ async function handleOrdersBatchPatch(payload, res) {
   const keys = Object.keys(row);
   if (!keys.length) {
     sendJson(res, 400, { ok: false, error: "no allowed values supplied" });
+    return;
+  }
+
+  if (usePostgresPreview) {
+    const postgresResult = await mirrorOrderBatchPatchToPostgres(orderIds, row);
+    if (postgresResult.ok === false) {
+      sendJson(res, 500, { ok: false, updated: 0, source: "postgres", postgres: postgresResult, error: postgresResult.error || "postgres order batch patch failed" });
+      return;
+    }
+    sendJson(res, 200, { ok: true, updated: orderIds.length, source: "postgres", postgres: postgresResult });
     return;
   }
 
@@ -1594,9 +1612,7 @@ async function handleOrdersBatchPatch(payload, res) {
   } finally {
     db.close();
   }
-
-  const postgresResult = await mirrorOrderBatchPatchToPostgres(orderIds, row);
-  sendJson(res, 200, { ok: true, updated: orderIds.length, postgres: postgresResult });
+  sendJson(res, 200, { ok: true, updated: orderIds.length, source: "sqlite", postgres: { ok: true, skipped: true } });
 }
 
 async function patchSqliteOrder(orderId, values) {
@@ -3517,7 +3533,7 @@ const server = http.createServer((req, res) => databaseRequestContext.run({}, as
   }
 
   if (requestPath === "/api/orders-batch-patch" && req.method === "POST") {
-    handleJsonPost(req, res, (payload) => enqueueDbMutation(() => handleOrdersBatchPatch(payload, res)));
+    handleJsonPost(req, res, (payload) => handleOrdersBatchPatch(payload, res));
     return;
   }
 
@@ -3686,7 +3702,7 @@ const server = http.createServer((req, res) => databaseRequestContext.run({}, as
   }
 
   if (requestPath === "/api/postgres/order-patch" && req.method === "POST") {
-    handleJsonPost(req, res, (payload) => enqueueDbMutation(() => handlePostgresOrderPatch(payload, res)));
+    handleJsonPost(req, res, (payload) => handlePostgresOrderPatch(payload, res));
     return;
   }
 
