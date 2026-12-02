@@ -4,6 +4,8 @@ const path = require("path");
 const crypto = require("crypto");
 const zlib = require("zlib");
 const { promisify } = require("util");
+const { AsyncLocalStorage } = require("node:async_hooks");
+const { IncrementalSqliteStore } = require("./incremental-sqlite-store");
 const { createPriceAuditService, isAuthorized: isPriceAuditAuthorized } = require("./price-audit-core");
 
 const root = __dirname;
@@ -32,6 +34,24 @@ const trafficHistoryObject = process.env.TRAFFIC_HISTORY_OBJECT || "traffic-usag
 const trafficHistoryPath = path.join(dataDir, trafficHistoryObject.replace(/[\\/]+/g, "-"));
 const trafficHistoryFlushMs = Math.max(30 * 1000, Number(process.env.TRAFFIC_HISTORY_FLUSH_MS || 60 * 1000));
 const gzip = promisify(zlib.gzip);
+const databaseRequestContext = new AsyncLocalStorage();
+const incrementalStore = useSupabase && usePostgresPreview ? new IncrementalSqliteStore({
+  key: `${supabaseBucket}/${supabaseDbObject}`,
+  maxBytes: maxDbBytes,
+  readLegacy: () => readLegacyDatabaseFromSupabase(),
+  rpc: async (name, args) => {
+    const response = await fetch(`${postgresPreviewUrl}/rest/v1/rpc/${name}`, {
+      method: "POST", headers: postgresHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(args), signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) {
+      const error = new Error(`Incremental database request failed (${response.status})`);
+      error.status = response.status === 409 ? 409 : 503;
+      throw error;
+    }
+    return response.json();
+  },
+}) : null;
 let SQLRuntimePromise = null;
 let dbMutationQueue = Promise.resolve();
 let databaseBufferCache = null;
@@ -661,7 +681,7 @@ async function findPriceAuditProductInSqlite(input = {}) {
 async function withCurrentSqliteDatabase(task) {
   const SQL = await initServerSql();
   const buffer = await readCurrentDatabaseBuffer();
-  const db = new SQL.Database(buffer);
+  const db = new SQL.Database(new Uint8Array(buffer));
   try {
     return await task(db);
   } finally {
@@ -1606,10 +1626,34 @@ function uniqueValues(values) {
 }
 
 async function readDatabaseFromSupabase() {
+  if (incrementalStore) {
+    const current = await incrementalStore.read();
+    if (current) {
+      updateDatabaseBufferCache(current);
+      return rememberDatabaseSnapshot(current);
+    }
+  }
   const now = Date.now();
   if (databaseBufferCache && now - databaseBufferCacheLoadedAt < dbCacheTtlMs) {
-    return Buffer.from(databaseBufferCache);
+    return rememberDatabaseSnapshot(databaseBufferCache);
   }
+  const buffer = await readLegacyDatabaseFromSupabase();
+  updateDatabaseBufferCache(buffer);
+  return rememberDatabaseSnapshot(buffer);
+}
+
+function rememberDatabaseSnapshot(buffer) {
+  const context = databaseRequestContext.getStore();
+  if (context) context.snapshot = buffer;
+  return buffer;
+}
+
+function bindDatabaseContext(callback) {
+  const context = databaseRequestContext.getStore() || {};
+  return (...args) => databaseRequestContext.run(context, () => callback(...args));
+}
+
+async function readLegacyDatabaseFromSupabase() {
   const response = await fetch(supabaseObjectUrl(), {
     headers: supabaseHeaders(),
   });
@@ -1621,12 +1665,21 @@ async function readDatabaseFromSupabase() {
   }
 
   const buffer = Buffer.from(await response.arrayBuffer());
-  updateDatabaseBufferCache(buffer);
-  return Buffer.from(buffer);
+  return buffer;
 }
 
 async function writeDatabaseToSupabase(body) {
   const safeBody = await applyProductCustomerSettingsToSqliteBuffer(body);
+  if (incrementalStore) {
+    const current = await incrementalStore.read();
+    if (current) {
+      const before = databaseRequestContext.getStore()?.snapshot;
+      await incrementalStore.write(safeBody, before);
+      updateDatabaseBufferCache(safeBody);
+      rememberDatabaseSnapshot(safeBody);
+      return;
+    }
+  }
   const response = await fetch(supabaseObjectUrl(), {
     method: "POST",
     headers: supabaseHeaders({
@@ -1722,7 +1775,8 @@ async function applyProductCustomerSettingsToSqliteBuffer(body) {
 }
 
 function updateDatabaseBufferCache(body) {
-  databaseBufferCache = Buffer.from(body);
+  // All callers treat database snapshots as immutable and copy into sql.js.
+  databaseBufferCache = body;
   databaseBufferCacheLoadedAt = Date.now();
 }
 
@@ -1830,7 +1884,7 @@ function handleDatabasePost(req, res) {
     chunks.push(chunk);
   });
 
-  req.on("end", () => {
+  req.on("end", bindDatabaseContext(() => {
     const body = Buffer.concat(chunks);
     if (!body.subarray(0, 16).toString("utf8").startsWith("SQLite format 3")) {
       send(res, 400, "invalid sqlite database");
@@ -1877,7 +1931,7 @@ function handleDatabasePost(req, res) {
         console.error(error);
         send(res, error.status || 500, error.message || "save failed", error.currentVersion ? { "X-Database-Version": error.currentVersion } : {});
       });
-  });
+  }));
 
   req.on("error", () => send(res, 500, "request failed"));
 }
@@ -1895,7 +1949,7 @@ function handleJsonPost(req, res, callback) {
     chunks.push(chunk);
   });
 
-  req.on("end", () => {
+  req.on("end", bindDatabaseContext(() => {
     let payload;
     try {
       payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
@@ -1907,7 +1961,7 @@ function handleJsonPost(req, res, callback) {
       console.error(error);
       sendJson(res, error.status || 500, { ok: false, error: error.message || "save failed" });
     });
-  });
+  }));
 
   req.on("error", () => sendJson(res, 500, { ok: false, error: "request failed" }));
 }
@@ -3334,15 +3388,32 @@ function handleStatic(req, res) {
   });
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer((req, res) => databaseRequestContext.run({}, async () => {
   attachTrafficMeter(req, res);
   const requestPath = (req.url || "/").split("?")[0];
+
+  // A short, explicit cutover gate blocks new mutations before either database
+  // is touched. Requests are buffered by Node until their body handlers attach.
+  if (incrementalStore && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+    try {
+      const rows = await postgresRows(`sales_sqlite_store?select=mode&key=eq.${encodeURIComponent(incrementalStore.key)}`);
+      if (rows[0]?.mode === "paused") {
+        sendJson(res, 503, { ok: false, error: "Database storage maintenance; retry shortly" });
+        return;
+      }
+    } catch {
+      sendJson(res, 503, { ok: false, error: "Database storage status unavailable; retry shortly" });
+      return;
+    }
+  }
 
   if (requestPath === "/healthz") {
     sendJson(res, 200, {
       ok: true,
       storage: useSupabase ? "supabase" : "disk",
       pickingChangesApi: true,
+      storageRevision: "incremental-sqlite-v1-20261202",
+      incrementalStorage: incrementalStore ? { mode: incrementalStore.mode, ...incrementalStore.stats } : { mode: "unavailable" },
       pickingChangesStorage: usePostgresPreview ? "postgres" : (useSupabase ? "sqlite-supabase" : "sqlite-disk"),
       postgresPreview: {
         configured: usePostgresPreview,
@@ -3613,7 +3684,7 @@ const server = http.createServer((req, res) => {
   }
 
   handleStatic(req, res);
-});
+}));
 
 server.listen(port, host, () => {
   console.log(`Sales Analytics is running on http://${host === "0.0.0.0" ? "localhost" : host}:${port}`);

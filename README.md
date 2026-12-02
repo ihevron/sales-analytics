@@ -59,6 +59,38 @@ MAX_DB_BYTES=1073741824
 
 ## Docker
 
+### Incremental database storage (December 2026)
+
+When both Storage and Postgres credentials are configured, `sales_sqlite_store`
+provides durable SQLite snapshots: a compressed base plus changed 4 KiB blocks.
+The existing relational Postgres writes and browser SQLite API are preserved.
+Every save checks the original SHA-256 version and commits the pages and new
+version in one database transaction. Stale writers receive HTTP 409. Failed RPCs
+do not fall back to an older Storage object. Reads verify the reconstructed hash.
+Ordinary picking updates transfer changed pages; large imports create a compressed
+checkpoint. `/healthz` exposes `storageRevision` and per-process upload counters.
+
+Deployment sequence:
+
+1. Apply `supabase/incremental-sqlite.sql` once. It creates only new service-role
+   tables/functions and leaves the `sales-analytics/sales-analytics.sqlite` row in
+   `legacy` mode. RLS denies browser roles access; only the server can call the RPCs.
+2. Deploy this code to **both** sales-analytics Render services and verify the
+   `storageRevision`. Keep a read-only export of `/api/db` as a pre-cutover backup.
+3. Set this row to `paused`. New mutations receive 503 before writing either
+   store. Drain existing requests and confirm no active saves before proceeding.
+4. Set mode to `incremental`. The first database read imports the latest legacy
+   snapshot once; later writes use only the new durable store. Verify a fresh
+   read, SHA-256, integrity, and both service health endpoints before completion.
+
+The original Storage object is retained as a **pre-cutover snapshot**, not a live
+copy. Never switch mode back to `legacy` or roll back to old server code directly:
+that would serve stale data. For rollback, pause writes, export and verify the
+current reconstructed `/api/db` while incremental reads remain available, restore
+that complete snapshot to the original Storage object, then switch to legacy and
+deploy the old version. Retain the incremental row until rollback is verified.
+Use the current `/api/db` export or Supabase database backups for current backups.
+
 ```powershell
 docker build -t hebrew-sales-analytics .
 docker run -d --name sales-analytics -p 4173:4173 -v sales-analytics-data:/data hebrew-sales-analytics
