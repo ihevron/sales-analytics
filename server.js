@@ -56,6 +56,7 @@ let SQLRuntimePromise = null;
 let dbMutationQueue = Promise.resolve();
 let databaseBufferCache = null;
 let databaseBufferCacheLoadedAt = 0;
+let activeMutationRequests = 0;
 let trafficStartedAt = new Date().toISOString();
 let trafficHistoryLoaded = false;
 let trafficHistoryDirty = false;
@@ -1672,6 +1673,11 @@ async function writeDatabaseToSupabase(body) {
   const safeBody = await applyProductCustomerSettingsToSqliteBuffer(body);
   if (incrementalStore) {
     const current = await incrementalStore.read();
+    if (incrementalStore.mode === "paused") {
+      const error = new Error("Database storage maintenance; retry shortly");
+      error.status = 503;
+      throw error;
+    }
     if (current) {
       const before = databaseRequestContext.getStore()?.snapshot;
       await incrementalStore.write(safeBody, before);
@@ -3405,6 +3411,11 @@ const server = http.createServer((req, res) => databaseRequestContext.run({}, as
       sendJson(res, 503, { ok: false, error: "Database storage status unavailable; retry shortly" });
       return;
     }
+    activeMutationRequests++;
+    let counted = true;
+    const finished = () => { if (counted) { counted = false; activeMutationRequests--; } };
+    res.once("finish", finished);
+    res.once("close", finished);
   }
 
   if (requestPath === "/healthz") {
@@ -3413,6 +3424,7 @@ const server = http.createServer((req, res) => databaseRequestContext.run({}, as
       storage: useSupabase ? "supabase" : "disk",
       pickingChangesApi: true,
       storageRevision: "incremental-sqlite-v1-20261202",
+      activeMutationRequests,
       incrementalStorage: incrementalStore ? { mode: incrementalStore.mode, ...incrementalStore.stats } : { mode: "unavailable" },
       pickingChangesStorage: usePostgresPreview ? "postgres" : (useSupabase ? "sqlite-supabase" : "sqlite-disk"),
       postgresPreview: {
